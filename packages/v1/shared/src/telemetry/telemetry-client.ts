@@ -89,7 +89,7 @@ export class TelemetryClient {
       ...flattenedProperties,
     };
     const orderedPropertiesWithGlobal = Object.keys(propertiesWithGlobal)
-      .sort()
+      .toSorted()
       .reduce(
         (obj, key) => {
           obj[key] = propertiesWithGlobal[key];

@@ -4,9 +4,9 @@ description: "useAgent Hook API Reference"
 ---
 
 `useAgent` is a React hook that provides access to [AG-UI](https://ag-ui.com) agents and subscribes to their state
-changes. It enables components to interact with agents, access their messages, and respond to updates in real-time.
-The hook always returns an agent instance. While the runtime is syncing, it returns a provisional runtime agent; once
-the runtime has synced, if the agent id does not exist the hook throws an error.
+changes. It enables components to interact with agents, access their messages, and respond to updates in real-time. The
+hook always returns an agent instance. While the runtime is syncing, it returns a provisional runtime agent; once the
+runtime has synced, if the agent id does not exist the hook throws an error.
 
 ## What is useAgent?
 
@@ -80,8 +80,7 @@ The hook returns an object with a single property:
 `AbstractAgent`
 
 The agent instance. During runtime synchronization, the hook returns a provisional runtime agent so you can bind UI
-immediately. After the runtime has synced (Connected or Error), if the agent id does not exist the hook throws an
-error.
+immediately. After the runtime has synced (Connected or Error), if the agent id does not exist the hook throws an error.
 
 ## Accessing Agent Messages
 
@@ -119,7 +118,6 @@ function MessageSender() {
   const { copilotkit } = useCopilotKit();
 
   const sendMessage = async (content: string) => {
-
     // Add message to agent
     agent.addMessage({
       id: crypto.randomUUID(),
@@ -202,7 +200,9 @@ function StateController() {
 
   return (
     <div>
-      <button onClick={() => updateState("counter", (agent.state.counter || 0) + 1)}>
+      <button
+        onClick={() => updateState("counter", (agent.state.counter || 0) + 1)}
+      >
         Increment Counter: {agent.state.counter || 0}
       </button>
     </div>
@@ -233,7 +233,9 @@ function CollaborativeTodo() {
   const toggleTodo = (id: string) => {
     agent.setState({
       ...agent.state,
-      todos: todos.map((todo) => (todo.id === id ? { ...todo, done: !todo.done } : todo)),
+      todos: todos.map((todo) =>
+        todo.id === id ? { ...todo, done: !todo.done } : todo,
+      ),
     });
   };
 
@@ -258,13 +260,19 @@ function CollaborativeTodo() {
       <ul>
         {todos.map((todo) => (
           <li key={todo.id}>
-            <input type="checkbox" checked={todo.done} onChange={() => toggleTodo(todo.id)} />
+            <input
+              type="checkbox"
+              checked={todo.done}
+              onChange={() => toggleTodo(todo.id)}
+            />
             <span className={todo.done ? "done" : ""}>{todo.text}</span>
           </li>
         ))}
       </ul>
 
-      <button onClick={() => addTodo(prompt("New todo:") || "")}>Add Todo</button>
+      <button onClick={() => addTodo(prompt("New todo:") || "")}>
+        Add Todo
+      </button>
 
       <button onClick={askAgentToOrganize}>Ask Agent to Organize</button>
     </div>
@@ -285,8 +293,6 @@ function MessageList() {
   const { agent } = useAgent({
     updates: [UseAgentUpdate.OnMessagesChanged],
   });
-
-  
 
   return (
     <ul>
@@ -310,8 +316,6 @@ function RunStatus() {
     agentId: "assistant",
     updates: [UseAgentUpdate.OnRunStatusChanged],
   });
-
-  
 
   return (
     <div className={`status ${agent.isRunning ? "running" : "idle"}`}>

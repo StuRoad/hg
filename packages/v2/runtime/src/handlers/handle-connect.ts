@@ -2,11 +2,20 @@ import { RunAgentInput, RunAgentInputSchema } from "@ag-ui/client";
 import { EventEncoder } from "@ag-ui/encoder";
 import { CopilotRuntime } from "../runtime";
 import { extractForwardableHeaders } from "./header-utils";
+import { IntelligenceAgentRunner } from "../runner/intelligence";
 
 interface ConnectAgentParameters {
   request: Request;
   runtime: CopilotRuntime;
   agentId: string;
+}
+
+interface ConnectRequestBody extends RunAgentInput {
+  lastSeenEventId?: string | null;
+}
+
+function isPlatformNotFoundError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(" 404:");
 }
 
 export async function handleConnectAgent({
@@ -34,9 +43,18 @@ export async function handleConnectAgent({
     // Parse and validate input BEFORE creating the stream
     // so we can return a proper error response
     let input: RunAgentInput;
+    let lastSeenEventId: string | null = null;
     try {
       const requestBody = await request.json();
       input = RunAgentInputSchema.parse(requestBody);
+      if (
+        "lastSeenEventId" in (requestBody as Record<string, unknown>) &&
+        (typeof (requestBody as Record<string, unknown>).lastSeenEventId ===
+          "string" ||
+          (requestBody as Record<string, unknown>).lastSeenEventId === null)
+      ) {
+        lastSeenEventId = (requestBody as ConnectRequestBody).lastSeenEventId ?? null;
+      }
     } catch (error) {
       console.error("Invalid connect request body:", error);
       return new Response(
@@ -51,6 +69,75 @@ export async function handleConnectAgent({
       );
     }
 
+    // For IntelligenceAgentRunner, fetch the active thread connection
+    // credentials and return the join token for the client socket.
+    if (runtime.runner instanceof IntelligenceAgentRunner) {
+      if (!runtime.intelligencePlatform) {
+        return new Response(
+          JSON.stringify({
+            error: "Intelligence platform not configured",
+            message:
+              "IntelligenceAgentRunner requires an intelligencePlatform client",
+          }),
+          {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+
+      try {
+        const result = await runtime.intelligencePlatform.connectThread({
+          threadId: input.threadId,
+          lastSeenEventId,
+        });
+
+        if (result === null) {
+          return new Response(null, {
+            status: 204,
+          });
+        }
+
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          },
+        });
+      } catch (error) {
+        if (isPlatformNotFoundError(error)) {
+          return new Response(null, {
+            status: 204,
+          });
+        }
+
+        return new Response(
+          JSON.stringify({
+            error: "Connect plan not available",
+            message: error instanceof Error ? error.message : String(error),
+          }),
+          {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          error: "Connect plan not available",
+          message: "Intelligence platform did not return a connect plan",
+        }),
+        {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
+    }
+
+    // Non-intelligence runner: stream SSE events directly.
     const stream = new TransformStream();
     const writer = stream.writable.getWriter();
     const encoder = new EventEncoder();

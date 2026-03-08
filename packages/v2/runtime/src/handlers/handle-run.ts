@@ -1,5 +1,6 @@
 import {
   AbstractAgent,
+  Message,
   RunAgentInput,
   RunAgentInputSchema,
 } from "@ag-ui/client";
@@ -8,11 +9,16 @@ import { MCPAppsMiddleware } from "@ag-ui/mcp-apps-middleware";
 import { EventEncoder } from "@ag-ui/encoder";
 import { CopilotRuntime } from "../runtime";
 import { extractForwardableHeaders } from "./header-utils";
+import { IntelligenceAgentRunner } from "../runner/intelligence";
 
 interface RunAgentParameters {
   request: Request;
   runtime: CopilotRuntime;
   agentId: string;
+}
+
+function isPlatformNotFoundError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(" 404:");
 }
 
 export async function handleRunAgent({
@@ -96,14 +102,178 @@ export async function handleRunAgent({
       );
     }
 
+    agent.setMessages(input.messages);
+    agent.setState(input.state);
+    agent.threadId = input.threadId;
+
+    // For IntelligenceAgentRunner, acquire thread connection credentials and
+    // return the join token so the client can connect to the Phoenix channel.
+    if (runtime.runner instanceof IntelligenceAgentRunner) {
+      if (!runtime.intelligencePlatform) {
+        return new Response(
+          JSON.stringify({
+            error: "Intelligence platform not configured",
+            message:
+              "IntelligenceAgentRunner requires an intelligencePlatform client",
+          }),
+          {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+
+      try {
+        await runtime.intelligencePlatform.getThread({
+          threadId: input.threadId,
+        });
+      } catch (error) {
+        if (!isPlatformNotFoundError(error)) {
+          return new Response(
+            JSON.stringify({
+              error: "Thread lookup failed",
+              message: error instanceof Error ? error.message : String(error),
+            }),
+            {
+              status: 502,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+
+        const userId = request.headers.get("X-User-Id");
+        if (!userId) {
+          return new Response(
+            JSON.stringify({
+              error: "Thread not found",
+              message:
+                "Thread does not exist and X-User-Id header is required to create it",
+            }),
+            {
+              status: 400,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+
+        try {
+          await runtime.intelligencePlatform.createThread({
+            threadId: input.threadId,
+            userId,
+            agentId,
+          });
+        } catch (createError) {
+          return new Response(
+            JSON.stringify({
+              error: "Failed to initialize thread",
+              message:
+                createError instanceof Error
+                  ? createError.message
+                  : String(createError),
+            }),
+            {
+              status: 500,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+      }
+
+      let joinCode: string | undefined;
+      let joinToken: string | undefined;
+      try {
+        const lockResult = await runtime.intelligencePlatform.acquireThreadLock(
+          {
+            threadId: input.threadId,
+            runId: input.runId,
+          },
+        );
+        joinToken = lockResult.joinToken;
+        joinCode = lockResult.joinCode;
+      } catch (error) {
+        return new Response(
+          JSON.stringify({
+            error: "Thread lock denied",
+            message: error instanceof Error ? error.message : String(error),
+          }),
+          {
+            status: 409,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+
+      if (!joinToken) {
+        return new Response(
+          JSON.stringify({
+            error: "Join token not available",
+            message: "Intelligence platform did not return a join token",
+          }),
+          {
+            status: 502,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+
+      let persistedInputMessages: Message[] | undefined;
+      if (Array.isArray(input.messages)) {
+        try {
+          const history = await runtime.intelligencePlatform.getThreadMessages({
+            threadId: input.threadId,
+          });
+          const historicMessageIds = new Set(
+            history.messages.map((message) => message.id),
+          );
+          persistedInputMessages = input.messages.filter(
+            (message) => !historicMessageIds.has(message.id),
+          );
+        } catch (error) {
+          return new Response(
+            JSON.stringify({
+              error: "Thread history lookup failed",
+              message: error instanceof Error ? error.message : String(error),
+            }),
+            {
+              status: 502,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+      }
+
+      // Kick off the agent run in the background with the join code.
+      runtime.runner
+        .run({
+          threadId: input.threadId,
+          agent,
+          input,
+          ...(persistedInputMessages !== undefined
+            ? { persistedInputMessages }
+            : {}),
+          ...(joinCode ? { joinCode } : {}),
+        })
+        .subscribe({
+          error: (error) => {
+            console.error("Error running agent:", error);
+          },
+        });
+
+      return new Response(JSON.stringify({ joinToken }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        },
+      });
+    }
+
+    // Non-intelligence runner: stream SSE events directly.
     const stream = new TransformStream();
     const writer = stream.writable.getWriter();
     const encoder = new EventEncoder();
     let streamClosed = false;
-
-    agent.setMessages(input.messages);
-    agent.setState(input.state);
-    agent.threadId = input.threadId;
 
     // Process the agent run in the background
     (async () => {

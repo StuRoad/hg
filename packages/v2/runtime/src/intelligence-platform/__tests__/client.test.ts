@@ -1,0 +1,352 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { IntelligencePlatformClient } from "../client";
+
+const fetchMock = vi.fn();
+globalThis.fetch = fetchMock;
+
+function jsonResponse(body: unknown, status = 200) {
+  return Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: status === 200 ? "OK" : "Error",
+    json: () => Promise.resolve(body),
+    text: () => Promise.resolve(JSON.stringify(body)),
+  } as Response);
+}
+
+function emptyResponse(status = 204) {
+  return Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: "No Content",
+    json: () => Promise.resolve(null),
+    text: () => Promise.resolve(""),
+  } as Response);
+}
+
+describe("IntelligencePlatformClient", () => {
+  let client: IntelligencePlatformClient;
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    client = new IntelligencePlatformClient({
+      apiUrl: "https://api.example.com",
+      apiKey: "test-key",
+    });
+  });
+
+  it("strips trailing slash from apiUrl", async () => {
+    const c = new IntelligencePlatformClient({
+      apiUrl: "https://api.example.com/",
+      apiKey: "k",
+    });
+    fetchMock.mockReturnValue(jsonResponse({ threads: [], joinCode: "" }));
+    await c.listThreads({ userId: "u", agentId: "a" });
+    expect(fetchMock.mock.calls[0][0]).toMatch(
+      /^https:\/\/api\.example\.com\/api/,
+    );
+  });
+
+  it("sends Bearer authorization header", async () => {
+    fetchMock.mockReturnValue(jsonResponse({ threads: [], joinCode: "" }));
+    await client.listThreads({ userId: "u", agentId: "a" });
+    const headers = fetchMock.mock.calls[0][1].headers;
+    expect(headers.Authorization).toBe("Bearer test-key");
+    expect(headers["Content-Type"]).toBe("application/json");
+  });
+
+  it("throws on non-ok response", async () => {
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchMock.mockReturnValue(jsonResponse({ error: "nope" }, 403));
+    await expect(
+      client.listThreads({ userId: "u", agentId: "a" }),
+    ).rejects.toThrow(/403/);
+    consoleSpy.mockRestore();
+  });
+
+  describe("listThreads", () => {
+    it("sends GET with userId and agentId query params", async () => {
+      const payload = {
+        threads: [
+          {
+            id: "t-1",
+            name: "Thread",
+            lastRunAt: "2026-01-01",
+            lastUpdatedAt: "2026-01-01",
+          },
+        ],
+        joinCode: "jc-list",
+      };
+      fetchMock.mockReturnValue(jsonResponse(payload));
+
+      const result = await client.listThreads({
+        userId: "user-1",
+        agentId: "agent-1",
+      });
+
+      expect(result).toEqual(payload);
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe(
+        "https://api.example.com/api/threads?userId=user-1&agentId=agent-1",
+      );
+      expect(opts.method).toBe("GET");
+    });
+  });
+
+  describe("updateThread", () => {
+    it("sends PATCH with userId, agentId, and updates in body", async () => {
+      const thread = {
+        id: "t-1",
+        name: "Renamed",
+        lastRunAt: "2026-01-01",
+        lastUpdatedAt: "2026-01-02",
+      };
+      fetchMock.mockReturnValue(jsonResponse({ thread }));
+
+      const result = await client.updateThread({
+        threadId: "t-1",
+        userId: "user-1",
+        agentId: "agent-1",
+        updates: { name: "Renamed" },
+      });
+
+      expect(result).toEqual(thread);
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe("https://api.example.com/api/threads/t-1");
+      expect(opts.method).toBe("PATCH");
+      expect(JSON.parse(opts.body)).toEqual({
+        userId: "user-1",
+        agentId: "agent-1",
+        name: "Renamed",
+      });
+    });
+
+    it("encodes threadId in the URL", async () => {
+      fetchMock.mockReturnValue(jsonResponse({}));
+      await client.updateThread({
+        threadId: "id/with spaces",
+        userId: "u",
+        agentId: "a",
+        updates: {},
+      });
+      expect(fetchMock.mock.calls[0][0]).toContain(
+        "/threads/id%2Fwith%20spaces",
+      );
+    });
+  });
+
+  describe("createThread", () => {
+    it("sends POST to create endpoint with thread bootstrap payload", async () => {
+      const thread = {
+        id: "t-1",
+        name: null,
+        lastRunAt: "2026-01-01",
+        lastUpdatedAt: "2026-01-02",
+      };
+      fetchMock.mockReturnValue(jsonResponse({ thread }));
+
+      const result = await client.createThread({
+        threadId: "t-1",
+        userId: "user-1",
+        agentId: "agent-1",
+      });
+
+      expect(result).toEqual(thread);
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe("https://api.example.com/api/threads");
+      expect(opts.method).toBe("POST");
+      expect(JSON.parse(opts.body)).toEqual({
+        threadId: "t-1",
+        userId: "user-1",
+        agentId: "agent-1",
+      });
+    });
+  });
+
+  describe("getThread", () => {
+    it("sends GET to thread endpoint and unwraps the thread payload", async () => {
+      const thread = {
+        id: "t-1",
+        name: "Thread",
+        createdAt: "2026-01-01",
+        updatedAt: "2026-01-02",
+      };
+      fetchMock.mockReturnValue(jsonResponse({ thread }));
+
+      const result = await client.getThread({ threadId: "t-1" });
+
+      expect(result).toEqual(thread);
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe("https://api.example.com/api/threads/t-1");
+      expect(opts.method).toBe("GET");
+    });
+  });
+
+  describe("getThreadMessages", () => {
+    it("sends GET to thread messages endpoint and returns the durable transcript", async () => {
+      const payload = {
+        messages: [
+          {
+            id: "m-1",
+            role: "user",
+            content: "Persisted",
+          },
+        ],
+      };
+      fetchMock.mockReturnValue(jsonResponse(payload));
+
+      const result = await client.getThreadMessages({ threadId: "t-1" });
+
+      expect(result).toEqual(payload);
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe("https://api.example.com/api/threads/t-1/messages");
+      expect(opts.method).toBe("GET");
+    });
+  });
+
+  describe("archiveThread", () => {
+    it("sends POST to archive endpoint with userId and agentId", async () => {
+      fetchMock.mockReturnValue(jsonResponse(undefined));
+
+      await client.archiveThread({
+        threadId: "t-1",
+        userId: "user-1",
+        agentId: "agent-1",
+      });
+
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe("https://api.example.com/api/threads/t-1/archive");
+      expect(opts.method).toBe("POST");
+      expect(JSON.parse(opts.body)).toEqual({
+        userId: "user-1",
+        agentId: "agent-1",
+      });
+    });
+  });
+
+  describe("deleteThread", () => {
+    it("sends DELETE with userId and agentId in body", async () => {
+      fetchMock.mockReturnValue(jsonResponse(undefined));
+
+      await client.deleteThread({
+        threadId: "t-1",
+        userId: "user-1",
+        agentId: "agent-1",
+      });
+
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe("https://api.example.com/api/threads/t-1");
+      expect(opts.method).toBe("DELETE");
+      expect(JSON.parse(opts.body)).toEqual({
+        userId: "user-1",
+        agentId: "agent-1",
+      });
+    });
+  });
+
+  describe("acquireThreadLock", () => {
+    it("sends POST to lock endpoint and returns thread connection credentials", async () => {
+      fetchMock.mockReturnValue(
+        jsonResponse({ joinToken: "jt-lock", joinCode: "jc-lock" }),
+      );
+
+      const result = await client.acquireThreadLock({
+        threadId: "t-1",
+        runId: "r-1",
+      });
+
+      expect(result).toEqual({ joinToken: "jt-lock", joinCode: "jc-lock" });
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe("https://api.example.com/api/threads/t-1/lock");
+      expect(opts.method).toBe("POST");
+      expect(JSON.parse(opts.body)).toEqual({ runId: "r-1" });
+    });
+
+    it("throws when lock is denied", async () => {
+      const consoleSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      fetchMock.mockReturnValue(jsonResponse("Thread is locked", 409));
+      await expect(
+        client.acquireThreadLock({ threadId: "t-1", runId: "r-1" }),
+      ).rejects.toThrow(/409/);
+      consoleSpy.mockRestore();
+    });
+  });
+
+  describe("getActiveJoinCode", () => {
+    it("sends GET to join-code endpoint and returns thread connection credentials", async () => {
+      fetchMock.mockReturnValue(
+        jsonResponse({ joinToken: "jt-active", joinCode: "jc-active" }),
+      );
+
+      const result = await client.getActiveJoinCode({ threadId: "t-1" });
+
+      expect(result).toEqual({ joinToken: "jt-active", joinCode: "jc-active" });
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe("https://api.example.com/api/threads/t-1/join-code");
+      expect(opts.method).toBe("GET");
+    });
+
+    it("throws when no active join code exists", async () => {
+      const consoleSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      fetchMock.mockReturnValue(jsonResponse("Not found", 404));
+      await expect(
+        client.getActiveJoinCode({ threadId: "t-1" }),
+      ).rejects.toThrow(/404/);
+      consoleSpy.mockRestore();
+    });
+  });
+
+  describe("connectThread", () => {
+    it("returns null on 204", async () => {
+      fetchMock.mockReturnValue(emptyResponse());
+
+      const result = await client.connectThread({
+        threadId: "t-1",
+        lastSeenEventId: "event-1",
+      });
+
+      expect(result).toBeNull();
+      const [url, opts] = fetchMock.mock.calls[0];
+      expect(url).toBe("https://api.example.com/api/threads/t-1/connect");
+      expect(opts.method).toBe("POST");
+      expect(JSON.parse(opts.body)).toEqual({ lastSeenEventId: "event-1" });
+    });
+
+    it("returns a bootstrap connect plan", async () => {
+      const payload = {
+        mode: "bootstrap",
+        latestEventId: "event-2",
+        events: [{ type: "MESSAGES_SNAPSHOT", messages: [] }],
+      };
+      fetchMock.mockReturnValue(jsonResponse(payload));
+
+      const result = await client.connectThread({
+        threadId: "t-1",
+        lastSeenEventId: "event-1",
+      });
+
+      expect(result).toEqual(payload);
+    });
+
+    it("returns a live connect plan", async () => {
+      const payload = {
+        mode: "live",
+        joinToken: "jt-live",
+        joinFromEventId: "event-2",
+        events: [],
+      };
+      fetchMock.mockReturnValue(jsonResponse(payload));
+
+      const result = await client.connectThread({
+        threadId: "t-1",
+        lastSeenEventId: "event-2",
+      });
+
+      expect(result).toEqual(payload);
+    });
+  });
+});

@@ -4,6 +4,8 @@ import { AbstractAgent, BaseEvent, HttpAgent } from "@ag-ui/client";
 import { A2UIMiddleware } from "@ag-ui/a2ui-middleware";
 import { handleRunAgent } from "../handlers/handle-run";
 import { CopilotRuntime } from "../runtime";
+import { IntelligenceAgentRunner } from "../runner/intelligence";
+import { IntelligencePlatformClient } from "../intelligence-platform/client";
 
 describe("handleRunAgent", () => {
   const createMockRuntime = (
@@ -182,10 +184,10 @@ describe("handleRunAgent", () => {
     stop: async () => false,
   });
 
-  const createRunRequest = () =>
+  const createRunRequest = (headers?: Record<string, string>) =>
     new Request("https://example.com/agent/my-agent/run", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({
         threadId: "thread-1",
         runId: "run-1",
@@ -282,5 +284,328 @@ describe("handleRunAgent", () => {
     });
 
     expect(useSpy).not.toHaveBeenCalled();
+  });
+
+  describe("IntelligenceAgentRunner join code path", () => {
+    const createIntelligenceRuntime = (
+      agent: AbstractAgent,
+      platform?: Partial<IntelligencePlatformClient>,
+    ) => {
+      const runner = Object.create(IntelligenceAgentRunner.prototype);
+      runner.run = vi.fn(
+        () =>
+          new Observable<BaseEvent>((subscriber) => {
+            subscriber.complete();
+          }),
+      );
+      return {
+        agents: Promise.resolve({ "my-agent": agent }),
+        transcriptionService: undefined,
+        beforeRequestMiddleware: undefined,
+        afterRequestMiddleware: undefined,
+        runner,
+        intelligencePlatform: platform,
+      } as unknown as CopilotRuntime;
+    };
+
+    const createAgentForIntelligence = () => {
+      const agent = {
+        clone: () => ({
+          ...agent,
+          setMessages: vi.fn(),
+          setState: vi.fn(),
+          threadId: undefined,
+          headers: {},
+        }),
+        setMessages: vi.fn(),
+        setState: vi.fn(),
+        threadId: undefined,
+        headers: {},
+      } as unknown as AbstractAgent;
+      return agent;
+    };
+
+    it("returns joinToken JSON when lock is acquired", async () => {
+      const agent = createAgentForIntelligence();
+      const platform = {
+        getThread: vi.fn().mockResolvedValue({
+          id: "thread-1",
+          name: null,
+        }),
+        getThreadMessages: vi.fn().mockResolvedValue({ messages: [] }),
+        acquireThreadLock: vi
+          .fn()
+          .mockResolvedValue({ joinToken: "jt-123", joinCode: "jc-123" }),
+      };
+      const runtime = createIntelligenceRuntime(agent, platform as any);
+
+      const response = await handleRunAgent({
+        runtime,
+        request: createRunRequest(),
+        agentId: "my-agent",
+      });
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("application/json");
+      const body = await response.json();
+      expect(body).toEqual({ joinToken: "jt-123" });
+      expect(platform.getThread).toHaveBeenCalledWith({
+        threadId: "thread-1",
+      });
+      expect(platform.acquireThreadLock).toHaveBeenCalledWith({
+        threadId: "thread-1",
+        runId: "run-1",
+      });
+      expect(platform.getThreadMessages).toHaveBeenCalledWith({
+        threadId: "thread-1",
+      });
+    });
+
+    it("passes joinCode to runner.run() when provided", async () => {
+      const agent = createAgentForIntelligence();
+      const platform = {
+        getThread: vi.fn().mockResolvedValue({
+          id: "thread-1",
+          name: null,
+        }),
+        getThreadMessages: vi.fn().mockResolvedValue({ messages: [] }),
+        acquireThreadLock: vi
+          .fn()
+          .mockResolvedValue({ joinToken: "jt-456", joinCode: "jc-456" }),
+      };
+      const runtime = createIntelligenceRuntime(agent, platform as any);
+
+      await handleRunAgent({
+        runtime,
+        request: createRunRequest(),
+        agentId: "my-agent",
+      });
+
+      expect(runtime.runner.run).toHaveBeenCalledWith(
+        expect.objectContaining({ joinCode: "jc-456" }),
+      );
+    });
+
+    it("returns 502 when joinToken is missing", async () => {
+      const agent = createAgentForIntelligence();
+      const platform = {
+        getThread: vi.fn().mockResolvedValue({
+          id: "thread-1",
+          name: null,
+        }),
+        getThreadMessages: vi.fn().mockResolvedValue({ messages: [] }),
+        acquireThreadLock: vi.fn().mockResolvedValue({ joinCode: "jc-789" }),
+      };
+      const runtime = createIntelligenceRuntime(agent, platform as any);
+
+      const response = await handleRunAgent({
+        runtime,
+        request: createRunRequest(),
+        agentId: "my-agent",
+      });
+
+      expect(response.status).toBe(502);
+      const body = await response.json();
+      expect(body.error).toBe("Join token not available");
+      expect(runtime.runner.run).not.toHaveBeenCalled();
+    });
+
+    it("returns 409 when thread lock is denied", async () => {
+      const agent = createAgentForIntelligence();
+      const platform = {
+        getThread: vi.fn().mockResolvedValue({
+          id: "thread-1",
+          name: null,
+        }),
+        getThreadMessages: vi.fn(),
+        acquireThreadLock: vi
+          .fn()
+          .mockRejectedValue(new Error("Thread is locked by another runner")),
+      };
+      const runtime = createIntelligenceRuntime(agent, platform as any);
+
+      const response = await handleRunAgent({
+        runtime,
+        request: createRunRequest(),
+        agentId: "my-agent",
+      });
+
+      expect(response.status).toBe(409);
+      const body = await response.json();
+      expect(body.error).toBe("Thread lock denied");
+      expect(body.message).toContain("Thread is locked by another runner");
+    });
+
+    it("passes only unseen input messages to the runner for durable persistence", async () => {
+      const agent = createAgentForIntelligence();
+      const platform = {
+        getThread: vi.fn().mockResolvedValue({
+          id: "thread-1",
+          name: null,
+        }),
+        getThreadMessages: vi.fn().mockResolvedValue({
+          messages: [
+            {
+              id: "msg-existing",
+              role: "user",
+              content: "First turn",
+            },
+          ],
+        }),
+        acquireThreadLock: vi
+          .fn()
+          .mockResolvedValue({ joinToken: "jt-123", joinCode: "jc-123" }),
+      };
+      const runtime = createIntelligenceRuntime(agent, platform as any);
+      const response = await handleRunAgent({
+        runtime,
+        request: new Request("https://example.com/agent/my-agent/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            threadId: "thread-1",
+            runId: "run-1",
+            state: {},
+            messages: [
+              {
+                id: "msg-existing",
+                role: "user",
+                content: "First turn",
+              },
+              {
+                id: "msg-new",
+                role: "user",
+                content: "Second turn",
+              },
+            ],
+            tools: [],
+            context: [],
+            forwardedProps: {},
+          }),
+        }),
+        agentId: "my-agent",
+      });
+
+      expect(response.status).toBe(200);
+      expect(runtime.runner.run).toHaveBeenCalledWith(
+        expect.objectContaining({
+          persistedInputMessages: [
+            {
+              id: "msg-new",
+              role: "user",
+              content: "Second turn",
+            },
+          ],
+        }),
+      );
+    });
+
+    it("returns 502 when durable thread history lookup fails", async () => {
+      const agent = createAgentForIntelligence();
+      const platform = {
+        getThread: vi.fn().mockResolvedValue({
+          id: "thread-1",
+          name: null,
+        }),
+        getThreadMessages: vi
+          .fn()
+          .mockRejectedValue(new Error("history unavailable")),
+        acquireThreadLock: vi
+          .fn()
+          .mockResolvedValue({ joinToken: "jt-123", joinCode: "jc-123" }),
+      };
+      const runtime = createIntelligenceRuntime(agent, platform as any);
+
+      const response = await handleRunAgent({
+        runtime,
+        request: createRunRequest(),
+        agentId: "my-agent",
+      });
+
+      expect(response.status).toBe(502);
+      const body = await response.json();
+      expect(body.error).toBe("Thread history lookup failed");
+      expect(runtime.runner.run).not.toHaveBeenCalled();
+    });
+
+    it("creates the thread before locking when run targets a fresh thread", async () => {
+      const agent = createAgentForIntelligence();
+      const platform = {
+        getThread: vi
+          .fn()
+          .mockRejectedValue(
+            new Error("Intelligence platform error 404: Not found"),
+          ),
+        createThread: vi.fn().mockResolvedValue({
+          id: "thread-1",
+          name: null,
+        }),
+        getThreadMessages: vi.fn().mockResolvedValue({ messages: [] }),
+        acquireThreadLock: vi
+          .fn()
+          .mockResolvedValue({
+            joinToken: "jt-created",
+            joinCode: "jc-created",
+          }),
+      };
+      const runtime = createIntelligenceRuntime(agent, platform as any);
+
+      const response = await handleRunAgent({
+        runtime,
+        request: createRunRequest({ "X-User-Id": "user-1" }),
+        agentId: "my-agent",
+      });
+
+      expect(response.status).toBe(200);
+      expect(platform.createThread).toHaveBeenCalledWith({
+        threadId: "thread-1",
+        userId: "user-1",
+        agentId: "my-agent",
+      });
+      expect(platform.acquireThreadLock).toHaveBeenCalledWith({
+        threadId: "thread-1",
+        runId: "run-1",
+      });
+    });
+
+    it("returns 400 when a fresh thread run is missing X-User-Id", async () => {
+      const agent = createAgentForIntelligence();
+      const platform = {
+        getThread: vi
+          .fn()
+          .mockRejectedValue(
+            new Error("Intelligence platform error 404: Not found"),
+          ),
+        createThread: vi.fn(),
+        getThreadMessages: vi.fn(),
+        acquireThreadLock: vi.fn(),
+      };
+      const runtime = createIntelligenceRuntime(agent, platform as any);
+
+      const response = await handleRunAgent({
+        runtime,
+        request: createRunRequest(),
+        agentId: "my-agent",
+      });
+
+      expect(response.status).toBe(400);
+      expect(platform.createThread).not.toHaveBeenCalled();
+      expect(platform.acquireThreadLock).not.toHaveBeenCalled();
+    });
+
+    it("returns 500 when intelligencePlatform is not configured", async () => {
+      const agent = createAgentForIntelligence();
+      const runtime = createIntelligenceRuntime(agent, undefined);
+
+      const response = await handleRunAgent({
+        runtime,
+        request: createRunRequest(),
+        agentId: "my-agent",
+      });
+
+      expect(response.status).toBe(500);
+      const body = await response.json();
+      expect(body.error).toBe("Intelligence platform not configured");
+    });
   });
 });

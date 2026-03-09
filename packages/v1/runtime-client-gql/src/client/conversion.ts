@@ -243,8 +243,17 @@ function getPartialArguments(args: string[]) {
   try {
     if (!args.length) return {};
 
-    return JSON.parse(untruncateJson(args.join("")));
+    const parsed = JSON.parse(untruncateJson(args.join("")));
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return {};
+    }
+    return parsed;
   } catch (e) {
+    console.warn("Failed to parse tool arguments, falling back to {}:", e);
     return {};
   }
 }

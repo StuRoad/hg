@@ -4,15 +4,13 @@ on:
   push:
     branches: [main]
     paths:
-      - "packages/v1/**"
-      - "packages/v2/**"
+      - "packages/**"
       - "sdk-python/**"
       - ".github/workflows/e2e_dojo.yml"
   pull_request:
     branches: [main]
     paths:
-      - "packages/v1/**"
-      - "packages/v2/**"
+      - "packages/**"
       - "sdk-python/**"
       - ".github/workflows/e2e_dojo.yml"
       - ".changeset"
@@ -27,6 +25,7 @@ on:
 env:
   NX_CI_EXECUTION_ID: ${{ github.head_ref }}-${{ github.sha }}-${{ github.run_attempt }}
   NX_CI_EXECUTION_ENV: "E2E Dojo"
+  NX_NO_CLOUD: true
 
 jobs:
   detect-changes:
@@ -41,8 +40,7 @@ jobs:
         with:
           filters: |
             ts:
-              - 'packages/v1/**'
-              - 'packages/v2/**'
+              - 'packages/**'
               - '.github/workflows/e2e_dojo.yml'
               - '.changeset'
             python:
